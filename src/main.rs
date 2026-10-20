@@ -217,6 +217,10 @@ enum Commands {
         #[arg(short, long)]
         id: Option<String>,
 
+        /// Path to an .agbundle archive to import/resume directly in Codex
+        #[arg(short, long)]
+        bundle: Option<PathBuf>,
+
         /// Print the synthesized handoff context prompt without launching Codex
         #[arg(long)]
         dry_run: bool,
@@ -248,6 +252,16 @@ enum CodexCliCommands {
         /// Output results in JSON format
         #[arg(long)]
         json: bool,
+    },
+
+    /// Import an .agbundle archive directly into Codex CLI
+    Import {
+        /// Path to the .agbundle archive
+        bundle: PathBuf,
+
+        /// Print the synthesized handoff context prompt without launching Codex
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Synchronize skills and MCP server configurations between Antigravity and Codex
@@ -518,6 +532,9 @@ fn main() -> Result<()> {
             } => {
                 handle_codex_list(workspace, limit, json)?;
             }
+            CodexCliCommands::Import { bundle, dry_run } => {
+                handle_handoff(&paths, None, true, None, Some(bundle), dry_run)?;
+            }
             CodexCliCommands::Sync {
                 skills,
                 mcp,
@@ -532,9 +549,10 @@ fn main() -> Result<()> {
             from_codex,
             to_codex,
             id,
+            bundle,
             dry_run,
         }) => {
-            handle_handoff(&paths, from_codex, to_codex, id, dry_run)?;
+            handle_handoff(&paths, from_codex, to_codex, id, bundle, dry_run)?;
         },
         Some(Commands::Completion { shell }) => {
             let mut cmd = Cli::command();
@@ -1329,8 +1347,34 @@ fn handle_handoff(
     from_codex: Option<String>,
     _to_codex: bool,
     id: Option<String>,
+    bundle: Option<PathBuf>,
     dry_run: bool,
 ) -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    if let Some(bundle_path) = bundle {
+        println!("\n{}", "=== Importing .agbundle into Codex CLI ===".bold().cyan());
+        if !bundle_path.exists() {
+            anyhow::bail!("Bundle file not found at {:?}", bundle_path);
+        }
+
+        let prompt = agx::codex::HandoffEngine::build_handoff_prompt_from_bundle(&bundle_path, &cwd)?;
+
+        if dry_run {
+            println!("{}", "--- Synthesized Handoff Prompt from Bundle ---".bold().yellow());
+            println!("{}", prompt);
+            return Ok(());
+        }
+
+        let codex_paths = agx::codex::CodexPaths::discover()?;
+        let bin = codex_paths
+            .find_binary()
+            .context("Codex CLI binary not found in PATH or ~/.local/bin/codex")?;
+
+        agx::codex::HandoffEngine::launch_codex_interactive(&bin, &cwd, &prompt)?;
+        return Ok(());
+    }
+
     if let Some(cdx_thread_id) = from_codex {
         println!("\n{}", "=== Codex -> Antigravity Handoff ===".bold().cyan());
         let codex_paths = agx::codex::CodexPaths::discover()?;
@@ -1361,7 +1405,6 @@ fn handle_handoff(
 
     // Default: Antigravity -> Codex
     println!("\n{}", "=== Antigravity -> Codex Handoff ===".bold().cyan());
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     // Resolve conversation ID
     let conv_id = if let Some(target_id) = id {

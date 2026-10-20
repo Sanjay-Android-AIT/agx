@@ -96,6 +96,118 @@ impl HandoffEngine {
         Ok(prompt_sections.join("\n"))
     }
 
+    /// Extracts context from an .agbundle archive and formats it as a Codex prompt
+    pub fn build_handoff_prompt_from_bundle(
+        bundle_path: &Path,
+        workspace_root: &Path,
+    ) -> Result<String> {
+        let mut archive = crate::bundler::open_archive(bundle_path)
+            .with_context(|| format!("Failed to open bundle archive at {:?}", bundle_path))?;
+
+        let mut title = "Antigravity Session".to_string();
+        let mut original_id = "unknown".to_string();
+        let mut task_content: Option<String> = None;
+        let mut plan_content: Option<String> = None;
+        let mut transcript_lines = Vec::new();
+
+        if let Ok(entries) = archive.entries() {
+            for entry in entries.flatten() {
+                let path_buf = match entry.path() {
+                    Ok(p) => p.to_path_buf(),
+                    Err(_) => continue,
+                };
+                let path_str = path_buf.to_string_lossy().replace('\\', "/");
+
+                if path_str == "manifest.json" {
+                    use std::io::Read;
+                    let mut reader = entry;
+                    let mut s = String::new();
+                    if reader.read_to_string(&mut s).is_ok() {
+                        if let Ok(m) = serde_json::from_str::<crate::models::BundleManifest>(&s) {
+                            title = m.conversation.title;
+                            original_id = m.conversation.conversation_id;
+                        }
+                    }
+                } else if path_str.ends_with("task.md") {
+                    use std::io::Read;
+                    let mut reader = entry;
+                    let mut s = String::new();
+                    if reader.read_to_string(&mut s).is_ok() {
+                        task_content = Some(s);
+                    }
+                } else if path_str.ends_with("plan.md") || path_str.ends_with("implementation_plan.md") {
+                    if plan_content.is_none() {
+                        use std::io::Read;
+                        let mut reader = entry;
+                        let mut s = String::new();
+                        if reader.read_to_string(&mut s).is_ok() {
+                            plan_content = Some(s);
+                        }
+                    }
+                } else if path_str.ends_with("transcript.jsonl") {
+                    use std::io::{BufRead, BufReader};
+                    let reader = BufReader::new(entry);
+                    for l in reader.lines().flatten() {
+                        transcript_lines.push(l);
+                    }
+                }
+            }
+        }
+
+        let mut prompt_sections = Vec::new();
+        prompt_sections.push(format!(
+            "# Context Handoff from Archived Antigravity Session `{}`: {}\n",
+            original_id, title
+        ));
+        prompt_sections.push(format!(
+            "Workspace root: `{}`\n",
+            workspace_root.display()
+        ));
+
+        if let Some(task) = task_content {
+            prompt_sections.push("## Current Task & Objectives\n".to_string());
+            prompt_sections.push(task.trim().to_string());
+            prompt_sections.push("\n".to_string());
+        }
+
+        if let Some(plan) = plan_content {
+            prompt_sections.push("## Active Implementation Plan\n".to_string());
+            prompt_sections.push(plan.trim().to_string());
+            prompt_sections.push("\n".to_string());
+        }
+
+        if !transcript_lines.is_empty() {
+            let recent_lines = if transcript_lines.len() > 10 {
+                &transcript_lines[transcript_lines.len() - 10..]
+            } else {
+                &transcript_lines[..]
+            };
+
+            let mut recent_context = Vec::new();
+            for l in recent_lines {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
+                    let step_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    let content_txt = val.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                    if !content_txt.is_empty() && (step_type == "USER_INPUT" || step_type == "PLANNER_RESPONSE") {
+                        recent_context.push(format!("- [{}] {}", step_type, content_txt.chars().take(200).collect::<String>()));
+                    }
+                }
+            }
+
+            if !recent_context.is_empty() {
+                prompt_sections.push("## Recent Context Turns\n".to_string());
+                prompt_sections.push(recent_context.join("\n"));
+                prompt_sections.push("\n".to_string());
+            }
+        }
+
+        prompt_sections.push(
+            "\nPlease inspect the current repository state and continue implementing the plan from where Antigravity left off.".to_string(),
+        );
+
+        Ok(prompt_sections.join("\n"))
+    }
+
     /// Launches Codex with the synthesized handoff prompt
     pub fn launch_codex_interactive(
         codex_binary: &Path,
