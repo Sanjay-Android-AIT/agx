@@ -149,6 +149,11 @@ impl CodexRestorer {
             rollout_text = PathRemapper::remap_import(&rollout_text, &target_ws);
             thread.cwd = PathRemapper::remap_import(&thread.cwd, &target_ws);
 
+            // If the thread ID was changed (e.g. safe-fork on collision), remap the session ID in the rollout JSONL
+            if final_id != original_id {
+                rollout_text = rollout_text.replace(&original_id, &final_id);
+            }
+
             let rollout_filename = format!("rollout-{}-{}.jsonl", ts_str, final_id);
             let target_rollout_path = codex_paths
                 .sessions_dir()
