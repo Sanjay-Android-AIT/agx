@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use colored::*;
+use std::io::Read;
 use std::path::Path;
 
 use crate::config::AntigravityPaths;
@@ -21,10 +22,7 @@ impl HandoffEngine {
             "# Context Handoff from Antigravity Session `{}`\n",
             conversation_id
         ));
-        prompt_sections.push(format!(
-            "Workspace root: `{}`\n",
-            workspace_root.display()
-        ));
+        prompt_sections.push(format!("Workspace root: `{}`\n", workspace_root.display()));
 
         // 1. Task description
         let task_file = brain_dir.join("task.md");
@@ -75,8 +73,14 @@ impl HandoffEngine {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
                         let step_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
                         let content_txt = val.get("content").and_then(|c| c.as_str()).unwrap_or("");
-                        if !content_txt.is_empty() && (step_type == "USER_INPUT" || step_type == "PLANNER_RESPONSE") {
-                            recent_context.push(format!("- [{}] {}", step_type, content_txt.chars().take(200).collect::<String>()));
+                        if !content_txt.is_empty()
+                            && (step_type == "USER_INPUT" || step_type == "PLANNER_RESPONSE")
+                        {
+                            recent_context.push(format!(
+                                "- [{}] {}",
+                                step_type,
+                                content_txt.chars().take(200).collect::<String>()
+                            ));
                         }
                     }
                 }
@@ -108,50 +112,56 @@ impl HandoffEngine {
         let mut original_id = "unknown".to_string();
         let mut task_content: Option<String> = None;
         let mut plan_content: Option<String> = None;
-        let mut transcript_lines = Vec::new();
+        let mut transcript_lines = std::collections::VecDeque::with_capacity(10);
+        let mut found_manifest = false;
 
-        if let Ok(entries) = archive.entries() {
-            for entry in entries.flatten() {
-                let path_buf = match entry.path() {
-                    Ok(p) => p.to_path_buf(),
-                    Err(_) => continue,
-                };
-                let path_str = path_buf.to_string_lossy().replace('\\', "/");
+        for entry_result in archive.entries().context("Failed to read bundle entries")? {
+            let mut entry = entry_result.context("Failed to read bundle entry")?;
+            let path_buf = entry
+                .path()
+                .context("Bundle contains an invalid entry path")?
+                .to_path_buf();
+            let path_str = path_buf.to_string_lossy().replace('\\', "/");
 
-                if path_str == "manifest.json" {
-                    use std::io::Read;
-                    let mut reader = entry;
-                    let mut s = String::new();
-                    if reader.read_to_string(&mut s).is_ok() {
-                        if let Ok(m) = serde_json::from_str::<crate::models::BundleManifest>(&s) {
-                            title = m.conversation.title;
-                            original_id = m.conversation.conversation_id;
-                        }
+            if path_str == "manifest.json" {
+                let mut contents = String::new();
+                entry
+                    .read_to_string(&mut contents)
+                    .context("Failed to read bundle manifest")?;
+                let manifest: crate::models::BundleManifest = serde_json::from_str(&contents)
+                    .context("Bundle contains an invalid manifest.json")?;
+                title = manifest.conversation.title;
+                original_id = manifest.conversation.conversation_id;
+                found_manifest = true;
+            } else if path_str.ends_with("task.md") {
+                let mut contents = String::new();
+                entry
+                    .read_to_string(&mut contents)
+                    .with_context(|| format!("Failed to read bundle entry '{}':", path_str))?;
+                task_content = Some(contents);
+            } else if path_str.ends_with("plan.md") || path_str.ends_with("implementation_plan.md")
+            {
+                if plan_content.is_none() {
+                    let mut contents = String::new();
+                    entry
+                        .read_to_string(&mut contents)
+                        .with_context(|| format!("Failed to read bundle entry '{}':", path_str))?;
+                    plan_content = Some(contents);
+                }
+            } else if path_str.ends_with("transcript.jsonl") {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(entry).lines() {
+                    let line = line.context("Failed to read archived transcript line")?;
+                    if transcript_lines.len() == 10 {
+                        transcript_lines.pop_front();
                     }
-                } else if path_str.ends_with("task.md") {
-                    use std::io::Read;
-                    let mut reader = entry;
-                    let mut s = String::new();
-                    if reader.read_to_string(&mut s).is_ok() {
-                        task_content = Some(s);
-                    }
-                } else if path_str.ends_with("plan.md") || path_str.ends_with("implementation_plan.md") {
-                    if plan_content.is_none() {
-                        use std::io::Read;
-                        let mut reader = entry;
-                        let mut s = String::new();
-                        if reader.read_to_string(&mut s).is_ok() {
-                            plan_content = Some(s);
-                        }
-                    }
-                } else if path_str.ends_with("transcript.jsonl") {
-                    use std::io::{BufRead, BufReader};
-                    let reader = BufReader::new(entry);
-                    for l in reader.lines().flatten() {
-                        transcript_lines.push(l);
-                    }
+                    transcript_lines.push_back(line);
                 }
             }
+        }
+
+        if !found_manifest {
+            anyhow::bail!("Bundle does not contain manifest.json");
         }
 
         let mut prompt_sections = Vec::new();
@@ -159,10 +169,7 @@ impl HandoffEngine {
             "# Context Handoff from Archived Antigravity Session `{}`: {}\n",
             original_id, title
         ));
-        prompt_sections.push(format!(
-            "Workspace root: `{}`\n",
-            workspace_root.display()
-        ));
+        prompt_sections.push(format!("Workspace root: `{}`\n", workspace_root.display()));
 
         if let Some(task) = task_content {
             prompt_sections.push("## Current Task & Objectives\n".to_string());
@@ -177,19 +184,19 @@ impl HandoffEngine {
         }
 
         if !transcript_lines.is_empty() {
-            let recent_lines = if transcript_lines.len() > 10 {
-                &transcript_lines[transcript_lines.len() - 10..]
-            } else {
-                &transcript_lines[..]
-            };
-
             let mut recent_context = Vec::new();
-            for l in recent_lines {
+            for l in &transcript_lines {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
                     let step_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
                     let content_txt = val.get("content").and_then(|c| c.as_str()).unwrap_or("");
-                    if !content_txt.is_empty() && (step_type == "USER_INPUT" || step_type == "PLANNER_RESPONSE") {
-                        recent_context.push(format!("- [{}] {}", step_type, content_txt.chars().take(200).collect::<String>()));
+                    if !content_txt.is_empty()
+                        && (step_type == "USER_INPUT" || step_type == "PLANNER_RESPONSE")
+                    {
+                        recent_context.push(format!(
+                            "- [{}] {}",
+                            step_type,
+                            content_txt.chars().take(200).collect::<String>()
+                        ));
                     }
                 }
             }
@@ -214,7 +221,10 @@ impl HandoffEngine {
         workspace_root: &Path,
         prompt: &str,
     ) -> Result<()> {
-        println!("{}", "Launching Codex CLI with Antigravity session context...".cyan());
+        println!(
+            "{}",
+            "Launching Codex CLI with Antigravity session context...".cyan()
+        );
 
         let mut child = std::process::Command::new(codex_binary)
             .arg("-C")
@@ -225,7 +235,10 @@ impl HandoffEngine {
 
         let status = child.wait()?;
         if !status.success() {
-            println!("{}", format!("Codex exited with status {}", status).yellow());
+            println!(
+                "{}",
+                format!("Codex exited with status {}", status).yellow()
+            );
         }
 
         Ok(())
