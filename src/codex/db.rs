@@ -193,4 +193,163 @@ impl CodexDb {
             Ok(None)
         }
     }
+
+    pub fn open_read_write(&self) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )
+        .with_context(|| {
+            format!("Failed to open Codex database at {:?} (read-write)", self.db_path)
+        })?;
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+        Ok(conn)
+    }
+
+    pub fn upsert_thread(&self, thread: &CodexThread) -> Result<()> {
+        let conn = self.open_read_write()?;
+        let query = "INSERT INTO threads (
+            id, rollout_path, created_at, updated_at, source, model_provider,
+            cwd, title, sandbox_policy, approval_mode, tokens_used, has_user_event,
+            archived, cli_version, first_user_message, memory_mode,
+            model, reasoning_effort, preview, history_mode
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11, ?12,
+            ?13, ?14, ?15, ?16,
+            ?17, ?18, ?19, ?20
+        ) ON CONFLICT(id) DO UPDATE SET
+            rollout_path = excluded.rollout_path,
+            updated_at = excluded.updated_at,
+            title = excluded.title,
+            preview = excluded.preview,
+            tokens_used = excluded.tokens_used,
+            cwd = excluded.cwd,
+            model = excluded.model";
+
+        let source = if thread.source.is_empty() { "cli" } else { &thread.source };
+        let provider = if thread.model_provider.is_empty() { "openai" } else { &thread.model_provider };
+        let model = thread.model.as_deref().unwrap_or("gpt-6-luna");
+        let effort = thread.reasoning_effort.as_deref().unwrap_or("medium");
+
+        conn.execute(
+            query,
+            rusqlite::params![
+                thread.id,
+                thread.rollout_path,
+                thread.created_at,
+                thread.updated_at,
+                source,
+                provider,
+                thread.cwd,
+                thread.title,
+                r#"{"type":"workspace-write","network_access":false,"exclude_tmpdir_env_var":false,"exclude_slash_tmp":false}"#,
+                "on-request",
+                thread.tokens_used,
+                1,
+                if thread.archived { 1 } else { 0 },
+                "0.163.0",
+                thread.first_user_message,
+                "enabled",
+                model,
+                effort,
+                thread.preview,
+                "legacy",
+            ],
+        ).with_context(|| format!("Failed to upsert Codex thread '{}' into {:?}", thread.id, self.db_path))?;
+
+        Ok(())
+    }
+
+    pub fn find_threads_by_cwd(&self, cwd: &str) -> Result<Vec<CodexThread>> {
+        self.list_threads(Some(cwd))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_test_db(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                model_provider TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sandbox_policy TEXT NOT NULL,
+                approval_mode TEXT NOT NULL,
+                tokens_used INTEGER NOT NULL DEFAULT 0,
+                has_user_event INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                archived_at INTEGER,
+                git_sha TEXT,
+                git_branch TEXT,
+                git_origin_url TEXT,
+                cli_version TEXT NOT NULL DEFAULT '',
+                first_user_message TEXT NOT NULL DEFAULT '',
+                agent_nickname TEXT,
+                agent_role TEXT,
+                memory_mode TEXT NOT NULL DEFAULT 'enabled',
+                model TEXT,
+                reasoning_effort TEXT,
+                agent_path TEXT,
+                created_at_ms INTEGER,
+                updated_at_ms INTEGER,
+                thread_source TEXT,
+                preview TEXT NOT NULL DEFAULT '',
+                recency_at INTEGER NOT NULL DEFAULT 0,
+                recency_at_ms INTEGER NOT NULL DEFAULT 0,
+                history_mode TEXT NOT NULL DEFAULT 'legacy',
+                name TEXT,
+                is_pinned INTEGER NOT NULL DEFAULT 0
+            );"
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_codex_db_roundtrip() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db_path = temp.path().join("state_test.sqlite");
+        let conn = Connection::open(&db_path)?;
+        create_test_db(&conn)?;
+        drop(conn);
+
+        let db = CodexDb::new(&db_path);
+        let thread = CodexThread {
+            id: "01test-1234-abcd-5678".to_string(),
+            rollout_path: "/tmp/rollout.jsonl".to_string(),
+            created_at: 1792500000,
+            updated_at: 1792501000,
+            source: "cli".to_string(),
+            model_provider: "openai".to_string(),
+            cwd: "/tmp/workspace".to_string(),
+            title: "Test Codex Thread".to_string(),
+            preview: "Test preview".to_string(),
+            tokens_used: 1234,
+            archived: false,
+            git_sha: None,
+            git_branch: None,
+            model: Some("gpt-6-luna".to_string()),
+            reasoning_effort: Some("medium".to_string()),
+            first_user_message: "Test first message".to_string(),
+        };
+
+        db.upsert_thread(&thread)?;
+
+        let loaded = db.get_thread("01test-1234")?.expect("Thread should be found");
+        assert_eq!(loaded.id, "01test-1234-abcd-5678");
+        assert_eq!(loaded.title, "Test Codex Thread");
+        assert_eq!(loaded.tokens_used, 1234);
+
+        let by_cwd = db.find_threads_by_cwd("/tmp/workspace")?;
+        assert_eq!(by_cwd.len(), 1);
+
+        Ok(())
+    }
 }

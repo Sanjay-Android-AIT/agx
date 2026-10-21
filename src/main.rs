@@ -254,10 +254,66 @@ enum CodexCliCommands {
         json: bool,
     },
 
-    /// Import an .agbundle archive directly into Codex CLI
+    /// Export a Codex thread or project sessions into a portable archive (.agbundle)
+    Export {
+        /// Codex thread ID (or prefix) to export
+        id: Option<String>,
+
+        /// Export all Codex threads for the current project workspace
+        #[arg(long)]
+        project: bool,
+
+        /// Export all Codex threads across all workspaces
+        #[arg(long)]
+        all: bool,
+
+        /// Destination output file path (defaults to codex_export_<id>.agbundle)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// Sanitize sensitive secrets, bearer tokens, and API keys
+        #[arg(short, long)]
+        sanitize: bool,
+
+        /// Workspace root for path remapping (defaults to current dir)
+        #[arg(long)]
+        workspace_root: Option<PathBuf>,
+    },
+
+    /// Restore an archive (.agbundle or Codex archive) directly into Codex local state and rollouts
+    Restore {
+        /// Path to the archive to restore into Codex
+        bundle: PathBuf,
+
+        /// Target local workspace directory to rebind to (defaults to current dir)
+        #[arg(short, long)]
+        target_workspace: Option<PathBuf>,
+
+        /// Overwrite if thread ID already exists locally (otherwise safely forks)
+        #[arg(long)]
+        overwrite: bool,
+
+        /// Show what would be restored without modifying local files or database
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Import an .agbundle archive directly into Codex CLI (interactive or native restore)
     Import {
         /// Path to the .agbundle archive
         bundle: PathBuf,
+
+        /// Restore directly into Codex SQLite state and rollout history instead of starting interactive CLI
+        #[arg(long, visible_alias = "restore")]
+        native: bool,
+
+        /// Target workspace directory (used when --native/--restore is specified)
+        #[arg(short, long)]
+        target_workspace: Option<PathBuf>,
+
+        /// Overwrite if thread ID already exists
+        #[arg(long)]
+        overwrite: bool,
 
         /// Print the synthesized handoff context prompt without launching Codex
         #[arg(long)]
@@ -532,8 +588,36 @@ fn main() -> Result<()> {
             } => {
                 handle_codex_list(workspace, limit, json)?;
             }
-            CodexCliCommands::Import { bundle, dry_run } => {
-                handle_handoff(&paths, None, true, None, Some(bundle), dry_run)?;
+            CodexCliCommands::Export {
+                id,
+                project,
+                all,
+                output,
+                sanitize,
+                workspace_root,
+            } => {
+                handle_codex_export(id, project, all, output, sanitize, workspace_root)?;
+            }
+            CodexCliCommands::Restore {
+                bundle,
+                target_workspace,
+                overwrite,
+                dry_run,
+            } => {
+                handle_codex_restore(bundle, target_workspace, overwrite, dry_run)?;
+            }
+            CodexCliCommands::Import {
+                bundle,
+                native,
+                target_workspace,
+                overwrite,
+                dry_run,
+            } => {
+                if native {
+                    handle_codex_restore(bundle, target_workspace, overwrite, dry_run)?;
+                } else {
+                    handle_handoff(&paths, None, true, None, Some(bundle), dry_run)?;
+                }
             }
             CodexCliCommands::Sync {
                 skills,
@@ -1339,6 +1423,151 @@ fn handle_codex_sync(
     }
 
     println!("\n{}", "✔ Synchronization completed successfully.".green().bold());
+    Ok(())
+}
+
+fn handle_codex_export(
+    id: Option<String>,
+    project: bool,
+    all: bool,
+    output: Option<PathBuf>,
+    sanitize: bool,
+    workspace_root: Option<PathBuf>,
+) -> Result<()> {
+    let codex_paths = agx::codex::CodexPaths::discover()?;
+    let db_path = codex_paths
+        .state_db()
+        .context("Codex state database not found")?;
+    let db = agx::codex::CodexDb::new(&db_path);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let ws_root = workspace_root.unwrap_or_else(|| cwd.clone());
+
+    let threads = if all {
+        db.list_threads(None)?
+    } else if project {
+        let cwd_str = cwd.to_string_lossy().to_string();
+        db.list_threads(Some(&cwd_str))?
+    } else if let Some(ref target_id) = id {
+        let t = db
+            .get_thread(target_id)?
+            .with_context(|| format!("Codex thread '{}' not found", target_id))?;
+        vec![t]
+    } else {
+        let cwd_str = cwd.to_string_lossy().to_string();
+        let list = db.list_threads(Some(&cwd_str))?;
+        if let Some(first) = list.into_iter().next() {
+            vec![first]
+        } else {
+            anyhow::bail!(
+                "No Codex threads found for current directory {:?}. Specify a thread ID with `agx codex export <id>` or use `--all`",
+                cwd
+            );
+        }
+    };
+
+    if threads.is_empty() {
+        println!("{}", "No matching Codex threads found to export.".yellow());
+        return Ok(());
+    }
+
+    println!("\n{}", "=== Exporting Codex Thread(s) ===".bold().cyan());
+    println!("  Threads Found   : {}", threads.len());
+    println!(
+        "  Sanitize        : {}",
+        if sanitize { "YES".green() } else { "NO".yellow() }
+    );
+    println!("  Workspace Root  : {:?}", ws_root);
+
+    for (idx, thread) in threads.iter().enumerate() {
+        let opts = agx::codex::CodexExportOptions {
+            thread_id: Some(thread.id.clone()),
+            project,
+            all,
+            output_path: if threads.len() == 1 { output.clone() } else { None },
+            sanitize,
+            workspace_root: Some(ws_root.clone()),
+        };
+
+        let (bundle_path, manifest) =
+            agx::codex::CodexExporter::export_thread(&codex_paths, thread, &opts)?;
+        println!(
+            "  [{}/{}] Exported thread '{}' ({}) -> {:?}",
+            idx + 1,
+            threads.len(),
+            if thread.id.len() >= 8 { &thread.id[..8] } else { &thread.id },
+            manifest.conversation.title,
+            bundle_path
+        );
+    }
+
+    println!("\n{}", "✔ Codex export complete!".bold().green());
+    Ok(())
+}
+
+fn handle_codex_restore(
+    bundle: PathBuf,
+    target_workspace: Option<PathBuf>,
+    overwrite: bool,
+    dry_run: bool,
+) -> Result<()> {
+    println!(
+        "\n{}",
+        "=== Restoring Session Archive into Codex CLI ===".bold().cyan()
+    );
+    let codex_paths = agx::codex::CodexPaths::discover()?;
+    let opts = agx::codex::CodexRestoreOptions {
+        bundle_path: bundle,
+        target_workspace,
+        overwrite,
+        dry_run,
+    };
+
+    if dry_run {
+        println!(
+            "{}",
+            "MODE: DRY-RUN (No files or databases will be modified)"
+                .yellow()
+                .bold()
+        );
+    }
+
+    let report = agx::codex::CodexRestorer::restore_bundle(&codex_paths, &opts)?;
+
+    println!("\n{}", "--- Restore Summary ---".bold());
+    println!("  Thread ID       : {}", report.thread_id.bold().green());
+    println!("  Title           : {}", report.title);
+    println!("  Target Workspace: {:?}", report.target_workspace);
+    println!("  Rollout File    : {:?}", report.rollout_path);
+    println!(
+        "  Origin          : {}",
+        if report.is_antigravity_conversion {
+            "Converted from Antigravity session".cyan()
+        } else {
+            "Native Codex session".cyan()
+        }
+    );
+
+    if dry_run {
+        println!(
+            "\n{}",
+            "Dry-run complete. Run without --dry-run to write into Codex.".green()
+        );
+    } else {
+        println!(
+            "\n{}",
+            format!(
+                "✔ Successfully restored thread into Codex! (ID: {})",
+                report.thread_id
+            )
+            .bold()
+            .green()
+        );
+        println!(
+            "You can resume it in Codex CLI now by running:\n  {}",
+            format!("codex resume {}", report.thread_id).cyan().bold()
+        );
+    }
+
     Ok(())
 }
 

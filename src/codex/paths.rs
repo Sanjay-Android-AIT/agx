@@ -91,4 +91,12 @@ impl CodexPaths {
     pub fn memories_db(&self) -> PathBuf {
         self.base_dir.join("memories_1.sqlite")
     }
+
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.base_dir.join("sessions")
+    }
+
+    pub fn session_index_file(&self) -> PathBuf {
+        self.base_dir.join("session_index.jsonl")
+    }
 }
