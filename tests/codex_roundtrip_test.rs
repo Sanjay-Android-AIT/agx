@@ -130,6 +130,7 @@ fn test_codex_export_and_restore_native() -> Result<()> {
         target_workspace: Some(restore_target_workspace.clone()),
         overwrite: false,
         dry_run: false,
+        open_app: false,
     };
 
     let report = CodexRestorer::restore_bundle(&dst_paths, &restore_opts)?;
@@ -231,6 +232,7 @@ fn test_antigravity_bundle_restore_into_codex() -> Result<()> {
         target_workspace: Some(target_ws.clone()),
         overwrite: false,
         dry_run: false,
+        open_app: false,
     };
 
     let report = CodexRestorer::restore_bundle(&cdx_paths, &restore_opts)?;

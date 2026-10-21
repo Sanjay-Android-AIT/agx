@@ -14,6 +14,7 @@ pub struct CodexRestoreOptions {
     pub target_workspace: Option<PathBuf>,
     pub overwrite: bool,
     pub dry_run: bool,
+    pub open_app: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,7 +107,7 @@ impl CodexRestorer {
 
         let is_native_codex = codex_thread_content.is_some() || rollout_content.is_some();
 
-        if is_native_codex {
+        let report = if is_native_codex {
             // Case 1: Native Codex Bundle
             let mut thread: CodexThread = if let Some(t_str) = codex_thread_content {
                 serde_json::from_str(&t_str)
@@ -168,14 +169,14 @@ impl CodexRestorer {
                 update_session_index(&codex_paths.session_index_file(), &final_id, &thread.title)?;
             }
 
-            Ok(CodexRestoreReport {
+            CodexRestoreReport {
                 thread_id: final_id,
                 title: thread.title,
                 rollout_path: target_rollout_path,
                 is_antigravity_conversion: false,
                 target_workspace: target_ws,
                 tokens_used: thread.tokens_used,
-            })
+            }
         } else {
             // Case 2: Antigravity Session converted into native Codex session
             let original_id = manifest.conversation.conversation_id.clone();
@@ -355,15 +356,26 @@ impl CodexRestorer {
                 update_session_index(&codex_paths.session_index_file(), &final_id, &title)?;
             }
 
-            Ok(CodexRestoreReport {
+            CodexRestoreReport {
                 thread_id: final_id,
                 title,
                 rollout_path: target_rollout_path,
                 is_antigravity_conversion: true,
                 target_workspace: target_ws,
                 tokens_used: 1500,
-            })
+            }
+        };
+
+        if !options.dry_run && options.open_app {
+            if cfg!(target_os = "macos") {
+                let _ = std::process::Command::new("open")
+                    .arg("-a")
+                    .arg("ChatGPT")
+                    .spawn();
+            }
         }
+
+        Ok(report)
     }
 }
 

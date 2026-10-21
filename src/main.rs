@@ -293,6 +293,10 @@ enum CodexCliCommands {
         #[arg(long)]
         overwrite: bool,
 
+        /// Open or focus ChatGPT desktop application after restore
+        #[arg(long, visible_alias = "open-app")]
+        app: bool,
+
         /// Show what would be restored without modifying local files or database
         #[arg(long)]
         dry_run: bool,
@@ -314,6 +318,10 @@ enum CodexCliCommands {
         /// Overwrite if thread ID already exists
         #[arg(long)]
         overwrite: bool,
+
+        /// Open or focus ChatGPT desktop application after restore (used with --native/--restore)
+        #[arg(long, visible_alias = "open-app")]
+        app: bool,
 
         /// Print the synthesized handoff context prompt without launching Codex
         #[arg(long)]
@@ -602,19 +610,21 @@ fn main() -> Result<()> {
                 bundle,
                 target_workspace,
                 overwrite,
+                app,
                 dry_run,
             } => {
-                handle_codex_restore(bundle, target_workspace, overwrite, dry_run)?;
+                handle_codex_restore(bundle, target_workspace, overwrite, app, dry_run)?;
             }
             CodexCliCommands::Import {
                 bundle,
                 native,
                 target_workspace,
                 overwrite,
+                app,
                 dry_run,
             } => {
                 if native {
-                    handle_codex_restore(bundle, target_workspace, overwrite, dry_run)?;
+                    handle_codex_restore(bundle, target_workspace, overwrite, app, dry_run)?;
                 } else {
                     handle_handoff(&paths, None, true, None, Some(bundle), dry_run)?;
                 }
@@ -1508,6 +1518,7 @@ fn handle_codex_restore(
     bundle: PathBuf,
     target_workspace: Option<PathBuf>,
     overwrite: bool,
+    app: bool,
     dry_run: bool,
 ) -> Result<()> {
     println!(
@@ -1520,6 +1531,7 @@ fn handle_codex_restore(
         target_workspace,
         overwrite,
         dry_run,
+        open_app: app,
     };
 
     if dry_run {
